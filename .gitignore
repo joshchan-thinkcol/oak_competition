@@ -9,3 +9,6 @@ cache/
 # listening tests and organiser documents (not needed to run)
 tuning/
 *.pdf
+# tests (kept locally, not pushed)
+tests/
+test_call.py
