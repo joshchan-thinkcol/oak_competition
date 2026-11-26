@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="zh-HK">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Voice Agent Test</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #ffffff; --text: #1d2330; --muted: #6b7280;
+    --line: #e3e6eb; --accent: #2563eb; --ok: #15803d; --warn: #b45309; --bad: #b91c1c;
+    --user: #eef2ff; --agent: #f0fdf4;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #12151b; --card: #1b2029; --text: #e7eaf0; --muted: #9aa3b2;
+      --line: #2b313c; --accent: #60a5fa; --ok: #4ade80; --warn: #fbbf24; --bad: #f87171;
+      --user: #1e2540; --agent: #16291f;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 16px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang HK", sans-serif; }
+  main { max-width: 760px; margin: 0 auto; padding: 24px 16px 48px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  .sub { color: var(--muted); margin: 0 0 20px; font-size: 14px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 18px; margin-bottom: 16px; }
+  .row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+  button { font: inherit; border: 0; border-radius: 999px; padding: 12px 22px; cursor: pointer;
+           background: var(--accent); color: #fff; font-weight: 600; }
+  button.secondary { background: transparent; color: var(--text); border: 1px solid var(--line); }
+  button.talk { min-width: 220px; padding: 18px 28px; font-size: 18px; }
+  button.talk.on { background: var(--bad); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  label { color: var(--muted); font-size: 14px; display: flex; gap: 6px; align-items: center; }
+  .status { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); }
+  .dot.listen { background: var(--accent); } .dot.user { background: var(--bad); }
+  .dot.think { background: var(--warn); } .dot.speak { background: var(--ok); }
+  .meter { flex: 1; min-width: 120px; height: 8px; background: var(--line); border-radius: 4px; overflow: hidden; }
+  .meter > div { height: 100%; width: 0; background: var(--accent); transition: width .05s; }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin-top: 14px; }
+  .stat { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; }
+  .stat b { display: block; font-size: 20px; }
+  .stat span { color: var(--muted); font-size: 12px; }
+  #log { display: flex; flex-direction: column; gap: 8px; }
+  .msg { padding: 10px 12px; border-radius: 10px; max-width: 90%; }
+  .msg.user { background: var(--user); align-self: flex-end; }
+  .msg.agent { background: var(--agent); align-self: flex-start; }
+  .msg.sys { color: var(--muted); font-size: 13px; align-self: center; }
+  .msg small { display: block; color: var(--muted); font-size: 12px; }
+  details { color: var(--muted); font-size: 14px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Cantonese voice agent test</h1>
+  <p class="sub">Press <b>Start call</b>. Then, like the portal, <b>hold Space</b> (or hold the big button) while you speak, and let go to send. Hold it again while the agent talks to interrupt.</p>
+
+  <div class="card">
+    <div class="row">
+      <button id="startBtn">Start call</button>
+      <button id="endBtn" class="secondary" disabled>End call</button>
+      <label><input type="checkbox" id="handsFree"> Hands-free instead (detects when you stop talking)</label>
+    </div>
+    <div class="row" style="margin-top:16px">
+      <button id="talkBtn" class="talk" disabled>Hold to talk</button>
+      <div class="status"><span class="dot" id="dot"></span><span id="state">Not connected</span></div>
+      <div class="meter"><div id="level"></div></div>
+    </div>
+    <div class="stats">
+      <div class="stat"><b id="sLat">–</b><span>Time to reply (you stop → agent starts)</span></div>
+      <div class="stat"><b id="sAvg">–</b><span>Average time to reply</span></div>
+      <div class="stat"><b id="sTurns">0</b><span>Turns answered</span></div>
+      <div class="stat"><b id="sYield">–</b><span>Last barge-in stop time</span></div>
+    </div>
+  </div>
+
+  <div class="card"><div id="log"><div class="msg sys">The conversation shows here.</div></div></div>
+
+  <details><summary>How to interrupt (barge-in)</summary>
+  <p>Hold Space while the agent is speaking. It should stop within 0.5 s. The "Last barge-in stop time" box shows how long it took.</p></details>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const RATE = 16000;
+let ws, ctx, micNode, stream;
+let turnIndex = 0, inTurn = false, agentIndex = null, agentSpeaking = false;
+let playQueue = [], nextTime = 0, eouAt = 0, latencies = [], answered = 0, bargeAt = 0;
+let preroll = [], sendBuf = [];
+// VAD
+let noise = 0.01, calib = [], speechFrames = 0, silenceFrames = 0;
+
+function setState(text, cls) { $('state').textContent = text; $('dot').className = 'dot ' + (cls || ''); }
+function addMsg(cls, text, note) {
+  const el = document.createElement('div'); el.className = 'msg ' + cls; el.textContent = text;
+  if (note) { const s = document.createElement('small'); s.textContent = note; el.appendChild(s); }
+  const log = $('log'); if (log.children.length === 1 && log.firstChild.classList.contains('sys') && !log.dataset.used) { log.innerHTML = ''; log.dataset.used = 1; }
+  log.appendChild(el); el.scrollIntoView({ block: 'nearest' });
+}
+function send(obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
+
+const WORKLET = `
+class Tap extends AudioWorkletProcessor {
+  process(inputs) { const ch = inputs[0][0]; if (ch) this.port.postMessage(ch.slice(0)); return true; }
+}
+registerProcessor('tap', Tap);`;
+
+async function startCall() {
+  $('startBtn').disabled = true;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: {
+      echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
+  } catch (e) { addMsg('sys', 'No microphone permission: ' + e.message); $('startBtn').disabled = false; return; }
+  ctx = new AudioContext({ sampleRate: RATE });
+  await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], { type: 'application/javascript' })));
+  const src = ctx.createMediaStreamSource(stream);
+  micNode = new AudioWorkletNode(ctx, 'tap');
+  micNode.port.onmessage = (e) => onMic(e.data);
+  src.connect(micNode);
+
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  ws = new WebSocket(`${proto}://${location.host}/`);
+  ws.binaryType = 'arraybuffer';
+  ws.onopen = () => send({ type: 'hello', pillar: 'e2e', deadline_ms: 8000, debug: true });
+  ws.onmessage = onServer;
+  ws.onclose = () => { setState('Disconnected', ''); endCall(true); };
+  ws.onerror = () => addMsg('sys', 'Connection error. Is e2e_server.py running?');
+  calib = []; turnIndex = 0; latencies = []; answered = 0;
+  setState('Connecting…', '');
+}
+
+function endCall(fromClose) {
+  stopPlayback();
+  if (!fromClose && ws) ws.close();
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  if (ctx) ctx.close();
+  ws = ctx = stream = null; inTurn = false;
+  $('startBtn').disabled = false; $('endBtn').disabled = true; $('talkBtn').disabled = true;
+  $('talkBtn').classList.remove('on'); $('talkBtn').textContent = 'Hold to talk';
+}
+
+// ---- microphone ----
+function toInt16(f32) {
+  const out = new Int16Array(f32.length);
+  for (let i = 0; i < f32.length; i++) { const s = Math.max(-1, Math.min(1, f32[i])); out[i] = s < 0 ? s * 0x8000 : s * 0x7fff; }
+  return out;
+}
+function onMic(f32) {
+  let sum = 0; for (let i = 0; i < f32.length; i++) sum += f32[i] * f32[i];
+  const rms = Math.sqrt(sum / f32.length);
+  $('level').style.width = Math.min(100, rms * 600) + '%';
+  const pcm = toInt16(f32);
+  if (inTurn) {
+    sendBuf.push(pcm);
+    if (sendBuf.reduce((n, a) => n + a.length, 0) >= 1600) flushAudio();
+  } else {
+    preroll.push(pcm); if (preroll.length > 40) preroll.shift(); // ~320 ms
+  }
+  if (!ws || ws.readyState !== 1 || !$('handsFree').checked) return;
+  // Learn the room noise in the first ~0.6 s.
+  if (calib.length < 75) { calib.push(rms); noise = Math.max(0.004, calib.reduce((a, b) => a + b, 0) / calib.length); return; }
+  const thresh = Math.max(0.015, noise * 3) * (agentSpeaking ? 2.5 : 1);
+  if (rms > thresh) { speechFrames++; silenceFrames = 0; } else { silenceFrames++; if (!inTurn) speechFrames = Math.max(0, speechFrames - 1); }
+  const needStart = agentSpeaking ? 25 : 8;   // 128-sample frames: ~200 ms / ~64 ms
+  if (!inTurn && speechFrames >= needStart) userStarts();
+  if (inTurn && silenceFrames >= 90) userStops(); // ~720 ms of quiet
+}
+function flushAudio() {
+  const n = sendBuf.reduce((a, b) => a + b.length, 0); const all = new Int16Array(n); let o = 0;
+  for (const a of sendBuf) { all.set(a, o); o += a.length; } sendBuf = [];
+  if (ws && ws.readyState === 1) ws.send(all.buffer);
+}
+function userStarts() {
+  if (agentSpeaking && agentIndex !== null) {
+    bargeAt = performance.now();
+    send({ type: 'barge_in', index: agentIndex });
+    stopPlayback();
+  }
+  inTurn = true; speechFrames = 0; silenceFrames = 0;
+  send({ type: 'turn', index: turnIndex, text: '', audio: { encoding: 'pcm_s16le_16k' } });
+  sendBuf = preroll; preroll = []; flushAudio();
+  setState('Listening to you…', 'user');
+  $('talkBtn').classList.add('on'); $('talkBtn').textContent = 'Talking… let go to send';
+}
+function userStops() {
+  flushAudio(); inTurn = false; speechFrames = 0; silenceFrames = 0;
+  send({ type: 'end_of_utterance' }); eouAt = performance.now(); turnIndex++;
+  setState('Thinking…', 'think');
+  $('talkBtn').classList.remove('on'); $('talkBtn').textContent = 'Hold to talk';
+}
+
+// ---- server messages and playback ----
+function onServer(e) {
+  if (typeof e.data !== 'string') { playPcm(e.data); return; }
+  const msg = JSON.parse(e.data);
+  if (msg.type === 'ready') {
+    setState('Listening', 'listen'); $('endBtn').disabled = false; $('talkBtn').disabled = false;
+    addMsg('sys', 'Connected. Start speaking.');
+  } else if (msg.type === 'speaking') {
+    agentIndex = msg.index; agentSpeaking = true;
+    if (eouAt) { const ms = Math.round(performance.now() - eouAt); latencies.push(ms); eouAt = 0;
+      $('sLat').textContent = (ms / 1000).toFixed(2) + ' s';
+      $('sAvg').textContent = (latencies.reduce((a, b) => a + b, 0) / latencies.length / 1000).toFixed(2) + ' s'; }
+    setState('Agent speaking', 'speak');
+  } else if (msg.type === 'turn_done') {
+    if (msg.yielded) {
+      if (bargeAt) $('sYield').textContent = Math.round(performance.now() - bargeAt) + ' ms';
+      bargeAt = 0; agentSpeaking = false; return;
+    }
+    answered++; $('sTurns').textContent = answered;
+    const wait = Math.max(0, nextTime - (ctx ? ctx.currentTime : 0));
+    setTimeout(() => { if (agentIndex === msg.index && !inTurn) { agentSpeaking = false; setState('Listening', 'listen'); } }, wait * 1000);
+  } else if (msg.type === 'debug') {
+    if (msg.user) addMsg('user', msg.user, msg.lang ? 'language: ' + msg.lang : '');
+    if (msg.reply) addMsg('agent', msg.reply, msg.timings || '');
+  } else if (msg.type === 'error') {
+    addMsg('sys', 'Server error: ' + msg.code);
+  }
+}
+function playPcm(buf) {
+  if (!ctx) return;
+  const i16 = new Int16Array(buf); const f32 = new Float32Array(i16.length);
+  for (let i = 0; i < i16.length; i++) f32[i] = i16[i] / 32768;
+  const ab = ctx.createBuffer(1, f32.length, RATE); ab.copyToChannel(f32, 0);
+  const node = ctx.createBufferSource(); node.buffer = ab; node.connect(ctx.destination);
+  nextTime = Math.max(nextTime, ctx.currentTime + 0.03); node.start(nextTime); nextTime += ab.duration;
+  playQueue.push(node); node.onended = () => { playQueue = playQueue.filter(n => n !== node); };
+}
+function stopPlayback() {
+  for (const n of playQueue) { try { n.stop(); } catch (_) {} }
+  playQueue = []; nextTime = 0; agentSpeaking = false;
+}
+
+$('startBtn').onclick = startCall;
+$('endBtn').onclick = () => endCall(false);
+// Push to talk, like the portal: hold the button or the space bar.
+const pttDown = () => { if (ws && ws.readyState === 1 && !inTurn) userStarts(); };
+const pttUp = () => { if (inTurn) userStops(); };
+$('talkBtn').addEventListener('pointerdown', (e) => { e.preventDefault(); pttDown(); });
+$('talkBtn').addEventListener('pointerup', pttUp);
+$('talkBtn').addEventListener('pointerleave', pttUp);
+document.addEventListener('keydown', (e) => { if (e.code === 'Space' && !e.repeat) { e.preventDefault(); pttDown(); } });
+document.addEventListener('keyup', (e) => { if (e.code === 'Space') { e.preventDefault(); pttUp(); } });
+</script>
+</body>
+</html>

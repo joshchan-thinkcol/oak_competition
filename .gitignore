@@ -1,0 +1,11 @@
+# secrets and local state
+.env
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+runs/
+cache/
+# listening tests and organiser documents (not needed to run)
+tuning/
+*.pdf
